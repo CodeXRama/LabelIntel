@@ -165,6 +165,20 @@ class OCRTextBlock(BaseModel):
         description="ID of enclosing DetectionRegion if localized within one, else None"
     )
     line_index: Optional[int] = Field(None, description="Sequential reading order line index")
+    original_text: Optional[str] = Field(
+        None,
+        description="Original local OCR text when a semantic correction was applied",
+    )
+    text_source: str = Field(
+        "local_ocr",
+        description="Provenance of text: local_ocr or local_ocr+llm_review",
+    )
+    llm_correction_confidence: Optional[float] = Field(
+        None,
+        ge=0.0,
+        le=1.0,
+        description="Confidence of an optional LLM text correction",
+    )
 
 
 class GlyphMeasurement(BaseModel):

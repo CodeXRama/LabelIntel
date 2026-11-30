@@ -25,6 +25,8 @@ from engines.cv_engine.schemas import OCRTextBlock
 from engines.cv_engine.validators.image_validator import validate_image_input
 from engines.fusion.fusion_engine import get_fusion_engine
 from engines.nlp_engine.engine import get_nlp_engine
+from engines.nlp_engine.schemas import DeclarationType, ExtractedEntity
+from engines.llm_engine import review_label
 
 # Distinct colors (BGR) for visual overlay annotations by DeclarationType
 DECLARATION_COLORS_BGR = {
@@ -268,10 +270,67 @@ def process_inspection(
                     "processing_warnings": ocr_warnings,
                 }
 
-    # 5. NLP Declarations Extraction
+    # 5. Local NLP plus optional evidence-grounded multimodal review. The LLM
+    # never supplies geometry; it can only cite local OCR block IDs.
     report_progress("nlp")
     nlp_engine = get_nlp_engine()
+    llm_review = review_label(ocr_blocks, image_bytes=file_bytes, filename=filename)
+    if llm_review.corrections:
+        corrected_blocks = []
+        for block in ocr_blocks:
+            correction = llm_review.corrections.get(block.block_id)
+            if not correction or correction["text"] == block.text.strip():
+                corrected_blocks.append(block)
+                continue
+            corrected_blocks.append(block.model_copy(update={
+                "original_text": block.text,
+                "text": correction["text"],
+                "text_source": "local_ocr+llm_review",
+                "llm_correction_confidence": correction["confidence"],
+            }))
+        ocr_blocks = corrected_blocks
     nlp_result = nlp_engine.extract_declarations(ocr_blocks)
+
+    # Add only declarations anchored to real OCR blocks. This catches grouped
+    # manufacturer/address and FSSAI lines that line-level regexes miss.
+    if llm_review.declarations:
+        entities = list(nlp_result.entities)
+        next_index = len(entities) + 1
+        existing_keys = {
+            (entity.declaration_type.value, tuple(sorted(entity.source_ocr_block_ids)))
+            for entity in entities
+        }
+        for suggestion in llm_review.declarations:
+            key = (suggestion["declaration_type"], tuple(sorted(suggestion["source_block_ids"])))
+            if key in existing_keys:
+                continue
+            try:
+                declaration_type = DeclarationType(suggestion["declaration_type"])
+            except ValueError:
+                continue
+            entities.append(ExtractedEntity(
+                entity_id=f"ent_{next_index:03d}",
+                declaration_type=declaration_type,
+                raw_text=suggestion["raw_text"],
+                confidence=suggestion["confidence"],
+                source_ocr_block_ids=suggestion["source_block_ids"],
+                normalized_data=None,
+                parsing_notes=[
+                    "Added by optional multimodal review; all evidence block IDs were validated locally.",
+                    suggestion["notes"],
+                ],
+            ))
+            existing_keys.add(key)
+            next_index += 1
+        detected_types = list({entity.declaration_type for entity in entities})
+        nlp_result = nlp_result.model_copy(update={
+            "total_entities_detected": len(entities),
+            "entities": entities,
+            "detected_declaration_types": detected_types,
+            "missing_mandatory_fields": [
+                field for field in nlp_engine.mandatory_fields if field not in detected_types
+            ],
+        })
 
     # 6. Evidence Fusion
     report_progress("fusion")
@@ -335,6 +394,7 @@ def process_inspection(
         "timing_ms": {
             "total_pipeline_ms": round(total_pipeline_ms, 1),
             "nlp_extraction_ms": nlp_result.extraction_time_ms,
+            "llm_review_ms": llm_review.elapsed_ms,
             "fusion_ms": fused_result.fusion_time_ms,
             "compliance_ms": compliance_report.evaluation_time_ms,
         },
@@ -343,7 +403,14 @@ def process_inspection(
             "high_confidence_blocks": sum(1 for b in ocr_blocks if b.confidence >= 0.85),
             "average_confidence": round(float(np.mean([b.confidence for b in ocr_blocks])), 4) if ocr_blocks else 0.0,
         },
-        "processing_warnings": ocr_warnings,
+        "processing_warnings": ocr_warnings + llm_review.warnings,
+        "llm_review": {
+            "enabled": llm_review.enabled,
+            "applied": llm_review.applied,
+            "corrected_blocks": len(llm_review.corrections),
+            "added_declarations": len(llm_review.declarations),
+            "elapsed_ms": llm_review.elapsed_ms,
+        },
         "ocr_reused": eval_ocr_blocks is not None,
         "ocr_blocks": [b.model_dump() for b in ocr_blocks],
         "fused_declarations": [d.model_dump() for d in fused_result.declarations],
